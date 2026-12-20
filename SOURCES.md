@@ -22,6 +22,18 @@ Every format `move.py` reads or writes comes from the official docs below, read 
 - MCP. `command`, `args`, `env`, `cwd`, `serverUrl`, `headers`. "Remote MCP servers must use the Streamable HTTP transport.": https://antigravity.google/docs/mcp
 - Permissions. `permissions` with `allow`, `ask` and `deny` in `~/.gemini/antigravity-cli/settings.json`, the `command(...)`, `read_file(...)`, `write_file(...)`, `read_url(...)` and `mcp(...)` rules, and "On Windows shells (`PowerShell`, `pwsh`, and Command Prompt), all commands require a full-line exact match by default": https://antigravity.google/docs/permissions
 
+## Grok Bot (SpaceXSI, xAI)
+
+Grok Bot keeps no setup files you could write to. It saves skills, lasting rules and apps when you ask it in chat, so `move.py grokbot` writes one file you attach, with the steps for the Bot at the top.
+
+- Skills. Save one by asking, for example "Save the process we just used as a skill called"; "Private skills are one library shared by all your Bots": https://docs.grok.com/grok-bot/skills-routines-and-automations
+- Lasting rules and memory. "When you discover a durable preference, boundary, or responsibility that should shape future work, tell the Bot and ask it to remember", "The Bot keeps lasting rules in its memory", and the memory import under Settings > General > Import: https://docs.grok.com/grok-bot/bots
+- Files. "The computer has a shared workspace at `/workspace`. Keep durable project files there in clear project folders.": https://docs.grok.com/grok-bot/computer-and-apps
+- Keys. "enter it in the secure secret card when the Bot asks": https://docs.grok.com/grok-bot/approvals-security-and-privacy
+- Custom rules. Under When Grok Bot wants to, Allow automatically or Ask first, and "You can have up to 20 Allow automatically rules and up to 20 Ask first rules, and each rule can be up to 1,000 characters": https://docs.grok.com/grok-bot/approvals-security-and-privacy
+- MCP. Streamable HTTP, legacy HTTP+SSE and stdio; for stdio, "Runs on the Bot's cloud computer and is available to every Bot on your account"; MCP prompts are not exposed: "Package reusable instructions as plugin skills instead": https://docs.grok.com/grok-bot/mcp
+- Hooks. Grok Bot has no hooks you can add. Inference hooks are an Enterprise setting that sends model requests to a security service, not a place for your scripts: https://docs.grok.com/grok-bot/inference-hooks
+
 ## Claude Code (Anthropic), what we read
 
 - Memory: CLAUDE.md locations, `@path` imports up to five hops, `.claude/rules/` with `paths`: https://code.claude.com/docs/en/memory
@@ -40,6 +52,10 @@ Every format `move.py` reads or writes comes from the official docs below, read 
 - On macOS and Linux, Antigravity matches a command rule by prefix, so an exact `allow` rule like `Bash(npm run test)` would allow more than you meant. We leave those out and list them. Exact `deny` rules move as prefixes, which blocks a little more, never less.
 - The hook bridge, which lets your Claude Code hooks run in Antigravity.
 - The `$CLAUDE_PROJECT_DIR` rewrite on Codex follows Codex's own advice for repo hooks: "prefer resolving from the git root".
+
+- For Grok Bot, the pack is plain Markdown with one fenced block per file, and the Bot asks you once before it saves anything. Skills, commands and agents keep their files under `/workspace/claude-code/`, and lasting rules point the Bot at them.
+- For Grok Bot, a value typed straight into your Claude Code MCP config never goes into the pack. The Bot asks for it in the secure secret card.
+- For Grok Bot, `deny` and `ask` permissions become plain-words lasting rules (for example: Never run commands that start with `rm -rf`) plus the same list as Ask first rules for you to add in Settings. `allow` rules don't move: Auto Review decides what runs.
 
 ## Where the official imports and this repo differ
 

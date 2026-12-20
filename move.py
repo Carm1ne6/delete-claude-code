@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""delete-claude-code: move your whole Claude Code setup to Codex or to Gemini (Antigravity).
+"""delete-claude-code: move your whole Claude Code setup to Codex, Gemini (Antigravity) or Grok Bot.
 
     python3 move.py scan                  what you have in Claude Code
     python3 move.py codex                 the plan for Codex, nothing is written
     python3 move.py codex --write         move it
     python3 move.py gemini --write        same for Antigravity (Gemini)
+    python3 move.py grokbot --write       one file to attach in Grok Bot, with steps for the Bot
     python3 move.py undo codex            put every file back, byte for byte
 
 Add --project DIR (more than once if you like) to move a repo's .claude/ folder and CLAUDE.md too.
@@ -22,9 +23,9 @@ import shlex
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 TOOL = "delete-claude-code"
 REPO = "https://github.com/Carm1ne6/delete-claude-code"
 PLUGIN = "claude-code"
@@ -1647,6 +1648,392 @@ def plan_gemini_project(claude, plan, proj):
     plan.next.append("Antigravity loads %s/.agents hooks and MCP after you trust the folder" % label)
 
 
+# ----------------------------------------------------------------------------- Grok Bot
+
+# Grok Bot keeps no config files you can write: it saves skills, lasting rules and apps when you ask it in chat.
+# So this target writes one plain Markdown pack with everything in it, plus the steps for the Bot to follow.
+GB_ROOT = PurePosixPath("/workspace/claude-code")
+GB_MARK = "<!-- made by delete-claude-code for Grok Bot -->"
+GB_MESSAGE = "Set up my Claude Code setup from the attached file. Follow the steps at the top of it."
+GB_SECRETY = re.compile(r"key|token|secret|pass|pwd|auth|cred|cookie|session|private", re.I)
+
+
+def grokbot_pack():
+    return home() / "delete-claude-code-grokbot.md"
+
+
+def fence_for(text):
+    longest = max([len(m) for m in re.findall(r"`+", text)] + [2])
+    return "`" * max(3, longest + 1)
+
+
+def gb_text_files(src, plan, where):
+    """[(relpath, text)] of a skill folder; binary files are left out and flagged."""
+    out = []
+    for root, dirs, files in os.walk(str(src)):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__", "node_modules"))
+        for name in sorted(files):
+            p = Path(root) / name
+            try:
+                out.append((p.relative_to(src).as_posix(), p.read_bytes().decode("utf-8")))
+            except UnicodeDecodeError:
+                plan.flag("skills", "%s: %s is not a text file, left out of the pack" % (where, p.relative_to(src).as_posix()))
+    return out
+
+
+def gb_desc(skill_md):
+    fm = "\n".join(l for l in (split_fm(skill_md)[0] or "").splitlines() if not l.lstrip().startswith("#"))
+    d = parse_fm(fm).get("description")
+    return re.sub(r"\s+", " ", str(d)).strip() if d else ""
+
+
+def gb_path(spec, label):
+    """A Claude Code path rule in plain words: //abs, ~/x, /x (project root), ./x, globs."""
+    s = spec.strip()
+    repo = " in the %s repo" % label if label else ""
+    if s.startswith("//"):
+        s, repo = s[1:], ""
+    elif s.startswith("~/"):
+        repo = ""
+    elif s.startswith("/"):
+        s = s[1:] if label else s
+    elif s.startswith("./"):
+        s = s[2:]
+    m = re.match(r"^(.*?)/\*\*$", s)
+    if m and not re.search(r"[*?\[]", m.group(1)):
+        return "anything in `%s`%s" % (m.group(1) or "/", repo)
+    if re.search(r"[*?\[]", s):
+        return "files matching `%s`%s" % (s, repo)
+    return "`%s`%s" % (s, repo)
+
+
+def gb_perm_rule(rule, kind, label=None):
+    """One Claude Code permission rule -> the action in plain words, or None."""
+    r = rule.strip()
+    if r.startswith("mcp__"):
+        parts = r.split("__")
+        if len(parts) < 3 or parts[2] in ("", "*"):
+            return "use the %s app" % parts[1]
+        return "use %s in the %s app" % (parts[2], parts[1])
+    m = re.match(r"^([A-Za-z]+)(?:\((.*)\))?$", r)
+    if not m:
+        return None
+    tool, arg = m.group(1), (m.group(2) or "").strip()
+    anything = arg in ("", "*", "**", "/**", "//**")
+    if tool in ("Bash", "PowerShell"):
+        if anything:
+            return "run any command"
+        pm = re.match(r"^(.*?)(?::\*| \*)$", arg)
+        if pm and pm.group(1).strip():
+            return "run commands that start with `%s`" % pm.group(1).strip()
+        return "run `%s`" % arg
+    if tool == "Read":
+        return "read any file" if anything else "read " + gb_path(arg, label)
+    if tool in ("Edit", "Write", "MultiEdit"):
+        return "change any file" if anything else "change " + gb_path(arg, label)
+    if tool == "WebFetch":
+        d = re.match(r"^domain:(.+)$", arg)
+        if d:
+            return "open pages on %s" % d.group(1)
+        return "open web pages" if anything else None
+    if tool == "WebSearch":
+        return "search the web"
+    return None
+
+
+def gb_mcp(name, s, plan, where):
+    """One MCP server -> (line for the pack, [secret names]) or (None, [])."""
+    kind = mcp_kind(s)
+    secrets = []
+
+    def hide(v, label):
+        refs = var_names(v)
+        if refs:
+            for r in refs:
+                if r not in secrets:
+                    secrets.append(r)
+            return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                          lambda m: "<%s>" % (m.group(1) or m.group(2)), v)
+        if GB_SECRETY.search(label):
+            n = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_").upper()
+            if n not in secrets:
+                secrets.append(n)
+            plan.flag("mcp", "%s (%s): had a value typed in for %s; it stays on your computer, the Bot asks for it in the secure secret card" % (name, where, label))
+            return "<%s>" % n
+        return v
+
+    if kind == "stdio":
+        cmd = [str(s.get("command"))] + [hide(str(a), "argument") for a in (s.get("args") or [])]
+        line = "- `%s`: a command on your computer: `%s`" % (name, " ".join(shlex.quote(c) if c and not c.startswith("<") else c for c in cmd))
+        env = s.get("env") or {}
+        for k in sorted(env):
+            if k not in secrets:
+                secrets.append(k)
+            if not var_names(str(env[k])):
+                plan.flag("mcp", "%s (%s): had a value typed in for %s; it stays on your computer, the Bot asks for it in the secure secret card" % (name, where, k))
+        if env:
+            line += ". Ask me for the values of %s and set them as its environment variables" % ", ".join(sorted(env))
+        local = [c for c in cmd if c.startswith(("/", "~", "./", "../")) or re.match(r"^[A-Za-z]:[\\/]", c)]
+        if s.get("cwd") or local:
+            plan.flag("mcp", "%s (%s): points at files on your computer; the Bot runs it on its cloud computer, where they don't exist" % (name, where))
+        return line, secrets
+    if kind in ("http", "sse"):
+        url = hide(str(s.get("url") or ""), "url")
+        line = "- `%s`: a remote server at %s" % (name, url)
+        if kind == "sse":
+            line += " (legacy SSE)"
+        hdrs = s.get("headers") or {}
+        if hdrs:
+            line += ", with headers: " + "; ".join("`%s: %s`" % (k, hide(str(hdrs[k]), k)) for k in sorted(hdrs))
+        return line, secrets
+    plan.flag("mcp", "%s (%s): %s servers are not supported by Grok Bot, left out" % (name, where, kind))
+    return None, []
+
+
+def plan_grokbot(claude, plan, projects):
+    pack = grokbot_pack()
+    if pack.is_file() and GB_MARK not in read_text(pack):
+        plan.flag("pack", "%s exists and was not made by %s; nothing was planned" % (tilde(pack), TOOL))
+        return
+    files, rules, skills, agents, apps, secrets, ask_first = [], [], [], [], [], [], []
+    taken = set()
+
+    def add_rule(text):
+        if text not in rules:
+            rules.append(text)
+
+    # instructions
+    gm = claude.global_md()
+    rule_files = Claude.md_files(claude.dir / "rules")
+    if gm:
+        body = inline_imports(read_text(gm), gm.parent)
+        files.append(("CLAUDE.md", body))
+        add_rule("Before every task, read %s/CLAUDE.md and follow it." % GB_ROOT)
+        ccount = len(re.findall(r"claude code|CLAUDE\.md|\bclaude\b", body, re.I))
+        if ccount:
+            plan.flag("instructions", "CLAUDE.md names Claude %s; read those lines, some may not apply in Grok Bot" % plural(ccount, "time"))
+    for r in rule_files:
+        fm, body = split_fm(read_text(r))
+        paths = as_list(parse_fm(fm).get("paths"))
+        rel = "rules/" + r.relative_to(claude.dir / "rules").as_posix()
+        files.append((rel, inline_imports(body, r.parent)))
+        if paths:
+            add_rule("When you work on files matching %s, read %s/%s first and follow it." % (", ".join(paths), GB_ROOT, rel))
+        else:
+            add_rule("Before every task, also read %s/%s and follow it." % (GB_ROOT, rel))
+    add_rule("When you work in a repo that has a CLAUDE.md or AGENTS.md, read it first and follow it.")
+    if gm or rule_files:
+        what = "CLAUDE.md" + (" + " + plural(len(rule_files), "rule") if rule_files else "") if gm else plural(len(rule_files), "rule")
+        plan.row("+", "instructions", what, "pack: files in %s + lasting rules" % GB_ROOT)
+
+    # skills and commands, user first, then each project
+    def add_skill(src_dir, name, where, suffix=""):
+        if name in taken:
+            return 0
+        taken.add(name)
+        dest = GB_ROOT / "skills" / name
+        for rel, text in gb_text_files(src_dir, plan, where):
+            if rel == "SKILL.md":
+                text, meta, dropped, notes = rewrite_skill_md(text, name, dest, "grokbot")
+                note_flags(plan, "skills", where, notes, dropped, meta)
+                desc = gb_desc(text).rstrip(".") + suffix
+                only = meta.get("disable-model-invocation") is True
+                skills.append((name, desc, only))
+            files.append(("skills/%s/%s" % (name, rel), text))
+        return 1
+
+    def add_command(f, name, where, suffix=""):
+        if name in taken:
+            return 0
+        taken.add(name)
+        text, meta, dropped, notes = rewrite_skill_md(read_text(f), name, GB_ROOT / "skills" / name, "grokbot", from_command=True)
+        note_flags(plan, "commands", where, notes, dropped, meta)
+        skills.append((name, gb_desc(text).rstrip(".") + suffix, True))
+        files.append(("skills/%s/SKILL.md" % name, text))
+        return 1
+
+    def add_agent(f, where, prefix="", suffix=""):
+        fm, body = split_fm(read_text(f))
+        meta = parse_fm(fm)
+        name = slug(prefix + str(meta.get("name") or f.stem))
+        if name in [a[0] for a in agents]:
+            return 0
+        new_body, _ = convert_body(body, GB_ROOT / "agents", ())
+        desc = re.sub(r"\s+", " ", str(meta.get("description") or first_line(new_body) or name)).strip()
+        agents.append((name, desc.rstrip(".") + suffix))
+        files.append(("agents/%s.md" % name, "# %s\n\n%s\n\n%s" % (name, desc, new_body.lstrip("\n"))))
+        dropped = [k for k in ("tools", "model", "permissionMode", "skills", "mcpServers", "hooks", "memory", "effort")
+                   if meta.get(k) not in (None, "", "inherit")]
+        if dropped:
+            plan.flag("agents", "%s (%s): not carried over: %s" % (name, where, ", ".join(dropped)))
+        return 1
+
+    n_sk = sum(add_skill(d, slug(d.name), "~/.claude/skills/" + d.name) for d in Claude.skill_dirs(claude.dir / "skills"))
+    n_cmd = 0
+    for f in Claude.md_files(claude.dir / "commands"):
+        name = slug(f.stem) if slug(f.stem) not in taken else slug(f.stem + "-command")
+        n_cmd += add_command(f, name, tilde(f))
+    n_ag = sum(add_agent(f, tilde(f)) for f in Claude.md_files(claude.dir / "agents"))
+    if n_sk:
+        plan.row("+", "skills", str(n_sk), "pack: private skills, shared by all your Bots")
+    if n_cmd:
+        plan.row("+", "commands", "%d -> skills" % n_cmd, "pack: private skills (ask for them by name)")
+    if n_ag:
+        plan.row("+", "subagents", str(n_ag), "pack: a skill or a focused Bot each, the Bot asks you")
+
+    # MCP
+    def add_servers(servers, where, suffix=""):
+        n = 0
+        for name, s in sorted(servers.items()):
+            if not isinstance(s, dict):
+                continue
+            line, sec = gb_mcp(name, s, plan, where)
+            if line is None:
+                continue
+            rest = [x for x in sec if x not in (s.get("env") or {})]
+            if rest:
+                line += ". Ask me for: %s" % ", ".join(rest)
+            apps.append(line + suffix)
+            for x in sec:
+                if x not in secrets:
+                    secrets.append(x)
+            n += 1
+        return n
+
+    servers = claude.user_mcp()
+    if servers:
+        n = add_servers(servers, "~/.claude.json")
+        plan.row("+", "MCP servers", "%d of %d" % (n, len(servers)), "pack: apps, keys through the secure secret card")
+
+    # permissions -> lasting rules for the Bot, and Ask first rules for the user
+    def add_perms(settings_list, label=None):
+        p = claude.perms(settings_list)
+        n_allow, used = len(p["allow"]), 0
+        for kind in ("deny", "ask"):
+            for rule, src in p[kind]:
+                what = gb_perm_rule(rule, kind, label)
+                if not what:
+                    plan.flag("permissions", "%s %s (%s): no plain-words match, left out" % (kind, rule, src))
+                    continue
+                add_rule(("Never %s." if kind == "deny" else "Ask me before you %s.") % what)
+                if what not in ask_first:
+                    ask_first.append(what)
+                used += 1
+        return n_allow, used, sum(len(v) for v in p.values())
+
+    n_allow, used, total = add_perms([("~/.claude/settings.json", claude.settings)])
+
+    # projects
+    hooks_total = len(claude.user_hooks())
+    for proj in projects:
+        label = proj.name
+        suffix = " (for the %s repo)" % label
+        n = 0
+        for d in Claude.skill_dirs(proj / ".claude" / "skills"):
+            name = slug(d.name) if slug(d.name) not in taken else slug(label + "-" + d.name)
+            n += add_skill(d, name, "%s/.claude/skills/%s" % (label, d.name), suffix)
+        for f in Claude.md_files(proj / ".claude" / "commands"):
+            name = slug(f.stem) if slug(f.stem) not in taken else slug(label + "-" + f.stem)
+            n += add_command(f, name, show(f), suffix)
+        if n:
+            plan.row("+", "project skills", "%d (%s)" % (n, label), "pack: private skills")
+        na = sum(add_agent(f, show(f), label + "-" if (slug(f.stem) in [a[0] for a in agents]) else "", suffix)
+                 for f in Claude.md_files(proj / ".claude" / "agents"))
+        if na:
+            plan.row("+", "project subagents", "%d (%s)" % (na, label), "pack: a skill or a focused Bot each")
+        ps = claude.project_mcp(proj)
+        if ps:
+            nm = add_servers(ps, label + "/.mcp.json", suffix)
+            plan.row("+", "project MCP", "%d of %d (%s)" % (nm, len(ps), label), "pack: apps")
+        a, u, t = add_perms(claude.project_settings(proj), label)
+        n_allow, used, total = n_allow + a, used + u, total + t
+        hooks_total += len(claude.hooks(claude.project_settings(proj)))
+        if project_md_files(proj):
+            plan.row("+", "project CLAUDE.md", label, "read in the repo (lasting rule)")
+        prules = Claude.md_files(proj / ".claude" / "rules")
+        for r in prules:
+            fm, body = split_fm(read_text(r))
+            paths = as_list(parse_fm(fm).get("paths"))
+            rel = "projects/%s/rules/%s" % (slug(label), r.relative_to(proj / ".claude" / "rules").as_posix())
+            files.append((rel, inline_imports(body, r.parent)))
+            add_rule("When you work on the %s repo%s, read %s/%s first and follow it." % (
+                label, " and on files matching " + ", ".join(paths) if paths else "", GB_ROOT, rel))
+        if prules:
+            plan.row("+", "project rules", "%d (%s)" % (len(prules), label), "pack: files + lasting rules")
+        if claude.local_mcp(proj):
+            plan.flag("mcp", "%s: %s private to you in this project (~/.claude.json); ask the Bot to add them" % (label, plural(len(claude.local_mcp(proj)), "MCP server")))
+
+    if total:
+        plan.row("+" if used else "=", "permissions", "%d of %d -> rules" % (used, total), "pack: lasting rules + Ask first rules for Settings")
+    if n_allow:
+        plan.flag("permissions", "%s not moved: Grok Bot's Auto Review decides what runs; add narrow Allow automatically rules in Settings > General > Custom rules if you want" % plural(n_allow, "allow rule"))
+    if len(ask_first) > 20:
+        plan.flag("permissions", "%d Ask first rules; Grok Bot keeps up to 20, pick the ones that matter" % len(ask_first))
+    if hooks_total:
+        plan.row("-", "hooks", str(hooks_total), "not moved: Grok Bot has no hooks you can add (inference hooks are for Enterprise admins)")
+    mem = claude.memory_projects()
+    if mem:
+        plan.row("-", "memory", plural(len(mem), "project"), "not moved: Grok Bot Settings > General > Import brings over what an assistant knows about you")
+    plugins = claude.plugins()
+    if plugins:
+        plan.row("-", "plugins", str(len(plugins)), "not moved: add the same apps from Connect apps")
+    n_local = claude.all_local_mcp_count(projects)
+    if n_local:
+        plan.flag("mcp", "%s local to single projects in ~/.claude.json; ask the Bot to add the ones you need" % plural(n_local, "MCP server"))
+
+    if not (files or apps or len(rules) > 1):
+        return
+    plan.set_file(pack, gb_pack_text(files, rules, skills, agents, apps, secrets, ask_first))
+    plan.row("+", "pack", "1 file", tilde(pack) + " (attach it in Grok Bot)")
+    plan.next.append("Open Grok Bot, attach %s and send:  %s" % (tilde(pack), GB_MESSAGE))
+    if ask_first:
+        plan.next.append("Then add the Ask first rules listed in the file under Settings > General > Custom rules")
+
+
+def gb_pack_text(files, rules, skills, agents, apps, secrets, ask_first):
+    out = [GB_MARK, "# My Claude Code setup, for Grok Bot", "",
+           "Made by %s %s from ~/.claude. %s" % (TOOL, VERSION, REPO), "",
+           "## Steps for you, Grok Bot", "",
+           "Read the whole file first. Then tell me in a few lines what you will save, and wait for my OK.", ""]
+    steps = []
+    if files:
+        steps.append("Write each file under \"Files\" to %s/<its path>, exactly as written. Make files in scripts/ folders executable." % GB_ROOT)
+    if rules:
+        steps.append("Remember each line under \"Lasting rules\" as a lasting rule.")
+    if skills:
+        steps.append("Save each skill under \"Skills\" as a private skill with that name and description. Its steps are its SKILL.md file. If I already have a skill with that name, ask me first.")
+    if agents:
+        steps.append("For each agent under \"Agents\", ask me once whether to save it as a skill or to create a focused Bot with those instructions.")
+    if apps:
+        steps.append("Add each app under \"Apps (MCP)\" as an MCP server. When one needs a key, ask me for it in the secure secret card, never in chat.")
+    steps.append("Tell me what you saved and what did not work.")
+    out += ["%d. %s" % (i + 1, s) for i, s in enumerate(steps)] + [""]
+    if rules:
+        out += ["## Lasting rules", ""] + ["- " + r for r in rules] + [""]
+    if skills:
+        out += ["## Skills", ""]
+        for name, desc, only in skills:
+            out.append("- `%s`: %s%s File: skills/%s/SKILL.md" % (
+                name, desc.rstrip(".") + "." if desc else "", " Use it only when I ask for it by name." if only else "", name))
+        out.append("")
+    if agents:
+        out += ["## Agents", ""] + ["- `%s`: %s File: agents/%s.md" % (n, d.rstrip(".") + ".", n) for n, d in agents] + [""]
+    if apps:
+        out += ["## Apps (MCP)", ""] + apps + [""]
+    if ask_first:
+        out += ["## For me: Ask first rules", "",
+                "Grok Bot: skip this part, it is for me. Me: add each line in Settings > General > Custom rules "
+                "(Auto-review on), under \"When Grok Bot wants to\", with \"It should: Ask first\".", ""]
+        out += ["- " + a for a in ask_first] + [""]
+    if files:
+        out += ["## Files", ""]
+        for rel, text in files:
+            f = fence_for(text)
+            lang = "markdown" if rel.endswith(".md") else ""
+            out += ["### " + rel, "", f + lang, text.rstrip("\n"), f, ""]
+    return "\n".join(out)
+
+
 # ----------------------------------------------------------------------------- apply / undo
 
 def mkdirs(path):
@@ -1737,13 +2124,15 @@ def undo(target, force=False):
         except OSError:
             pass
     print("Undone: %s removed, %d restored byte for byte. Claude Code was never touched." % (plural(removed, "file"), restored))
+    if target == "grokbot":
+        print("What Grok Bot already saved from the pack stays there: ask it to remove those skills, rules and apps.")
     return 0
 
 
 # ----------------------------------------------------------------------------- output
 
 def print_plan(plan, write):
-    name = {"codex": "Codex", "gemini": "Gemini (Antigravity)"}[plan.target]
+    name = {"codex": "Codex", "gemini": "Gemini (Antigravity)", "grokbot": "Grok Bot"}[plan.target]
     print("%s %s: %s, %s" % (TOOL, VERSION, name, "moving now" if write else "plan only, nothing written yet"))
     print("from %s\n" % tilde(claude_dir()))
     if not plan.rows:
@@ -1785,7 +2174,7 @@ def cmd_scan(projects):
     w = max(len(r[0]) for r in rows)
     for k, v in rows:
         print("  %s  %s" % (k.ljust(w), v))
-    print("\nNext:  %s codex     or     %s gemini" % (me(), me()))
+    print("\nNext:  %s codex   or   %s gemini   or   %s grokbot" % (me(), me(), me()))
     return 0
 
 
@@ -1797,6 +2186,8 @@ def cmd_move(target, projects, write, list_files=False):
     plan = Plan(target)
     if target == "codex":
         plan_codex(cl, plan, projects)
+    elif target == "grokbot":
+        plan_grokbot(cl, plan, projects)
     else:
         plan_gemini(cl, plan, projects)
     print_plan(plan, write)
@@ -1828,9 +2219,9 @@ def main(argv=None):
             sys.stdout.reconfigure(errors="replace")
         except Exception:
             pass
-    ap = argparse.ArgumentParser(prog="move.py", description="Move your Claude Code setup to Codex or Gemini (Antigravity).")
-    ap.add_argument("command", choices=["scan", "codex", "gemini", "antigravity", "undo", "version"])
-    ap.add_argument("target", nargs="?", choices=["codex", "gemini", "antigravity"], help="for undo")
+    ap = argparse.ArgumentParser(prog="move.py", description="Move your Claude Code setup to Codex, Gemini (Antigravity) or Grok Bot.")
+    ap.add_argument("command", choices=["scan", "codex", "gemini", "antigravity", "grokbot", "undo", "version"])
+    ap.add_argument("target", nargs="?", choices=["codex", "gemini", "antigravity", "grokbot"], help="for undo")
     ap.add_argument("--write", action="store_true", help="write the files (without it you only see the plan)")
     ap.add_argument("--project", action="append", default=[], metavar="DIR", help="also move this repo's .claude/ and CLAUDE.md")
     ap.add_argument("--force", action="store_true", help="undo files you changed after the move too")
@@ -1850,7 +2241,7 @@ def main(argv=None):
         return cmd_scan(projects)
     if a.command == "undo":
         if not a.target:
-            ap.error("undo needs a target: undo codex  or  undo gemini")
+            ap.error("undo needs a target: undo codex, undo gemini or undo grokbot")
         return undo("gemini" if a.target == "antigravity" else a.target, a.force)
     return cmd_move("gemini" if a.command == "antigravity" else a.command, projects, a.write, a.list)
 

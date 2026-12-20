@@ -179,6 +179,62 @@ class TestMove(Base):
         self.assertTrue((sk / "review-command" / "SKILL.md").is_file(), "a command named like a skill gets -command")
         self.assertTrue((self.proj / ".agents" / "skills" / "ship" / "SKILL.md").is_file())
 
+    def test_grokbot_round_trip(self):
+        self.check_round_trip("grokbot")
+        self.run_move("grokbot", "--write")
+        self.assertIn("What Grok Bot already saved", self.run_move("undo", "grokbot"))
+
+    def test_grokbot_pack(self):
+        cj = json.loads((self.home / ".claude.json").read_text(encoding="utf-8"))
+        cj["mcpServers"]["paid"] = {"type": "http", "url": "https://paid.example.com/mcp", "headers": {"X-Api-Key": "sk-live-123"}}
+        (self.home / ".claude.json").write_text(json.dumps(cj), encoding="utf-8")
+        out = self.run_move("grokbot", "--write", "--project", str(self.proj))
+        self.assertIn("attach ~/delete-claude-code-grokbot.md", out)
+        pack = (self.home / "delete-claude-code-grokbot.md").read_text(encoding="utf-8")
+
+        # values typed into the Claude Code config never go into the pack; the Bot asks for them in the secret card
+        self.assertNotIn("sk-live-123", pack)
+        self.assertNotIn("postgres://localhost/dev", pack)
+        self.assertIn("`X-Api-Key: <X_API_KEY>`. Ask me for: X_API_KEY", pack)
+        self.assertIn("Ask me for the values of DB_URL", pack)
+        self.assertIn("Bearer <DOCS_KEY>`. Ask me for: DOCS_KEY", pack)
+
+        for h in ("## Steps for you, Grok Bot", "## Lasting rules", "## Skills", "## Agents", "## Apps (MCP)",
+                  "## For me: Ask first rules", "## Files"):
+            self.assertIn(h, pack)
+        self.assertIn("- Before every task, read /workspace/claude-code/CLAUDE.md and follow it.", pack)
+        self.assertIn("read /workspace/claude-code/rules/typescript.md first", pack)
+        self.assertIn("read /workspace/claude-code/projects/app/rules/api.md first", pack)
+        self.assertIn("- Never run commands that start with `rm -rf`.", pack)
+        self.assertIn("- Never read `secrets` in the app repo.", pack)
+        self.assertIn("- Never change anything in `/etc`.", pack)
+        self.assertIn("/workspace/claude-code/skills/review/scripts/lint.sh", pack)
+        self.assertIn("Use it only when I ask for it by name.", pack)
+        self.assertIn("`release`: Cut a release (for the app repo).", pack)
+        self.assertNotIn("$ARGUMENTS", pack)
+        head = pack.split("\n## Files\n")[0]
+        self.assertNotIn("# claude-code:", head, "descriptions carry no frontmatter comments")
+        self.assertNotIn("git status", head, "allow rules are not turned into rules")
+
+        blocks = re.findall(r"^### (\S+)\n\n(`{3,})[a-z]*\n(.*?)\n\2\n", pack, re.S | re.M)
+        names = [b[0] for b in blocks]
+        self.assertEqual(len(names), len(re.findall(r"^### ", pack, re.M)), "every file block is fenced and closed")
+        for want in ("CLAUDE.md", "rules/git/commits.md", "skills/review/scripts/lint.sh", "agents/tester.md"):
+            self.assertIn(want, names)
+        for name in re.findall(r"^- `([a-z0-9-]+)`: .*File: skills/", pack, re.M):
+            self.assertIn("skills/%s/SKILL.md" % name, names)
+        for name, _, body in blocks:
+            if name.endswith("SKILL.md"):
+                self.assertTrue(fm_ok(body + "\n"), name)
+        self.assertIn("Write commit messages in the imperative.", dict((b[0], b[2]) for b in blocks)["rules/git/commits.md"])
+
+    def test_grokbot_leaves_foreign_pack(self):
+        f = self.home / "delete-claude-code-grokbot.md"
+        f.write_text("my own notes\n", encoding="utf-8")
+        out = self.run_move("grokbot", "--write")
+        self.assertIn("was not made by delete-claude-code", out)
+        self.assertEqual(f.read_text(encoding="utf-8"), "my own notes\n")
+
     def test_gemini_files(self):
         self.run_move("gemini", "--write", "--project", str(self.proj))
         p = self.home / ".gemini" / "config" / "plugins" / "claude-code"
